@@ -28,6 +28,9 @@ embassy-rp = { version = "0.10", features = [
 ] }
 embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
 panic-probe = { version = "1.0", features = ["print-defmt"] }
+embassy-sync = "0.8"
+embedded-io-async = "0.7"
+static_cell = "2.1"
 
 [profile.release]
 debug = 2

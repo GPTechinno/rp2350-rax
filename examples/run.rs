@@ -4,7 +4,8 @@
 //! modelled, and why it stopped.
 //!
 //! run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK]
-//!     [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]... ELF
+//!     [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]...
+//!     [--uart UART:HEX]... ELF
 //!
 //! `--pins` takes the mask of the GPIOs whose changes are printed (hex, all
 //! of them by default).
@@ -151,6 +152,8 @@ fn main() -> Result<(), String> {
     // what the USB host sends, once the device is configured: port, bytes,
     // whether a frame
     let mut sends: Vec<(usize, Vec<u8>, bool)> = Vec::new();
+    // what the board sends to a UART, from 1 s on, one a second
+    let mut uart_sends: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut elf_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -178,6 +181,10 @@ fn main() -> Result<(), String> {
                     arg == "--frame",
                 ));
             }
+            "--uart" => {
+                let spec = args.next().ok_or("--uart UART:HEX")?;
+                uart_sends.push(parse_port_hex(&spec)?);
+            }
             "--i2c" => i2c.push(parse_i2c(
                 &args.next().ok_or("--i2c BUS:ADDR[:REG=HEX,...]")?,
             )?),
@@ -190,7 +197,7 @@ fn main() -> Result<(), String> {
         }
     }
     let elf_path = elf_path
-        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]... ELF")?;
+        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]... [--uart UART:HEX]... ELF")?;
     let elf = std::fs::read(&elf_path).map_err(|e| format!("{elf_path}: {e}"))?;
 
     let table = Table::parse(&elf).ok().flatten();
@@ -214,7 +221,8 @@ fn main() -> Result<(), String> {
     let mut last_levels = 0u64;
     for elapsed_ms in 1..=ms {
         let event = chip.run_for(PS_PER_MS);
-        let now_ms = chip.now() as f64 / PS_PER_MS as f64;
+        let chip_now = chip.now();
+        let now_ms = chip_now as f64 / PS_PER_MS as f64;
         if let Some(rtt) = rtt {
             let bytes = chip.rtt_read(rtt, 0);
             match decoder.as_mut() {
@@ -242,6 +250,23 @@ fn main() -> Result<(), String> {
             }
         }
         let mut p = chip.periph();
+        if elapsed_ms.is_multiple_of(1000) && !uart_sends.is_empty() {
+            // the board's bytes at the UART's baud rate, 8N1, back to back
+            let (n, bytes) = uart_sends.remove(0);
+            let freqs = p.freqs();
+            let uart = &mut p.uart[n.min(1)];
+            let baud = uart.baud(&freqs).max(1);
+            let char_time = 10 * 1_000_000_000_000 / u64::from(baud);
+            let start = chip_now;
+            for (i, &byte) in bytes.iter().enumerate() {
+                uart.receive(start + (i as u64 + 1) * char_time, byte, baud);
+            }
+            println!(
+                "{now_ms:>10.3} ms  UART{n} receives at {baud} baud: \"{}\" ({})",
+                text(&bytes),
+                hex(&bytes)
+            );
+        }
         for (i, uart) in p.uart.iter_mut().enumerate() {
             let out = uart.take_sent();
             if !out.is_empty() {

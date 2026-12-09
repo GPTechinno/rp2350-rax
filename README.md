@@ -57,7 +57,8 @@ written to it chooses a register, the next ones are its bytes; a read gives them
 them, as `--i2c 1:71:20=01,FC=F001` preloads two. The USB host's notes (the device it
 configured) are printed; once the device is configured, `--send PORT:HEX` writes bytes to a CDC-ACM
 port and `--frame PORT:HEX` a frame to a vendor interface's port, one every 10 ms, and what the
-ports receive is printed.
+ports receive is printed. `--uart UART:HEX` sends bytes to UART0 or UART1 at its baud rate, one
+`--uart` a second from 1 s on, as the board would.
 
 `test-firmware/` is a cargo project of its own (embassy-rp 0.10 on an RP2350B,
 `thumbv8m.main-none-eabihf`):
@@ -71,7 +72,8 @@ cargo run --release --example run -- --ms 3000 --fast \
 embassy-rp brings the clocks to 150 MHz from the crystal and PLL_SYS and reads the chip's ID from
 the OTP; then every second of its time driver (TIMER0), the firmware logs, toggles GPIO40 (in the
 SIO's HI registers) and writes a line on UART0 at 115200 baud, after a float series on the FPU and
-a CRC-32 that grow each second; a second task counts on an atomic:
+a CRC-32 that grow each second; UART0 is a buffered one, on its interrupts, which echoes what it
+receives (`--uart 0:68656c6c6f` sends it `hello`); a second task counts on an atomic:
 
 ```
      1.000 ms  INFO  rp2350 test firmware: clk_sys 150000000 Hz, chip id e66058388b441c2f

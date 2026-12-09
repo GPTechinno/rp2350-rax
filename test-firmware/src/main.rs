@@ -2,8 +2,10 @@
 //! clocks up, then every second of the time driver a log over RTT, a toggle
 //! of GPIO40 (above the 32 pins of GPIO_OUT) and a line on UART0 (GPIO0 TX,
 //! 115200 baud), after two busy computations that grow each second, a float
-//! series on the Cortex-M33's FPU and a CRC-32 on its integer unit. Its
-//! atomics run on the load-acquire and store-release exclusives.
+//! series on the Cortex-M33's FPU and a CRC-32 on its integer unit. UART0 is
+//! a buffered one, on its interrupts: what it receives (GPIO1 RX) comes back
+//! as `echo: ...` lines. Its atomics run on the load-acquire and
+//! store-release exclusives.
 
 #![no_std]
 #![no_main]
@@ -14,11 +16,32 @@ use defmt::info;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_rp::gpio::{Level, Output};
-use embassy_rp::uart::{Blocking, Config as UartConfig, Uart};
+use embassy_rp::bind_interrupts;
+use embassy_rp::peripherals::UART0;
+use embassy_rp::uart::{BufferedInterruptHandler, BufferedUart, BufferedUartRx, Config as UartConfig};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embedded_io_async::{Read, Write};
 use embassy_time::{Duration, Instant, Ticker};
 use panic_probe as _;
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
+/// What UART0 received, for the main loop to echo.
+static RECEIVED: Channel<CriticalSectionRawMutex, ([u8; 32], usize), 4> = Channel::new();
+
+bind_interrupts!(struct Irqs {
+    UART0_IRQ => BufferedInterruptHandler<UART0>;
+});
+
+#[embassy_executor::task]
+async fn receiver(mut rx: BufferedUartRx) {
+    let mut buf = [0u8; 32];
+    loop {
+        if let Ok(len) = rx.read(&mut buf).await {
+            RECEIVED.send((buf, len)).await;
+        }
+    }
+}
 
 #[embassy_executor::task]
 async fn counter() {
@@ -40,9 +63,20 @@ async fn main(spawner: Spawner) {
     );
 
     let mut pin = Output::new(p.PIN_40, Level::Low);
-    let mut uart: Uart<'_, Blocking> =
-        Uart::new_blocking(p.UART0, p.PIN_0, p.PIN_1, UartConfig::default());
+    static TX: static_cell::StaticCell<[u8; 64]> = static_cell::StaticCell::new();
+    static RX: static_cell::StaticCell<[u8; 64]> = static_cell::StaticCell::new();
+    let uart = BufferedUart::new(
+        p.UART0,
+        p.PIN_0,
+        p.PIN_1,
+        Irqs,
+        TX.init([0; 64]),
+        RX.init([0; 64]),
+        UartConfig::default(),
+    );
+    let (mut tx, rx) = uart.split();
     spawner.spawn(counter().unwrap());
+    spawner.spawn(receiver(rx).unwrap());
 
     let mut ticker = Ticker::every(Duration::from_secs(1));
     let mut n = 0u32;
@@ -65,7 +99,13 @@ async fn main(spawner: Spawner) {
         info!("crc {}: {=u32:08x} in {} us", n, crc, us);
         let mut line = [0u8; 32];
         let len = format_line(&mut line, n);
-        uart.blocking_write(&line[..len]).unwrap();
+        tx.write_all(&line[..len]).await.unwrap();
+        while let Ok((bytes, len)) = RECEIVED.try_receive() {
+            info!("UART0 received {=[u8]:02x}", bytes[..len]);
+            tx.write_all(b"echo: ").await.unwrap();
+            tx.write_all(&bytes[..len]).await.unwrap();
+            tx.write_all(b"\r\n").await.unwrap();
+        }
     }
 }
 
