@@ -27,6 +27,7 @@ pub mod regfile;
 pub mod sio;
 pub mod timer;
 pub mod uart;
+pub mod usb;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ use regfile::RegFile;
 use sio::Sio;
 use timer::{Source, Timer};
 use uart::Uart;
+use usb::Usb;
 
 /// The virtual time in picoseconds and the PC of the instruction running,
 /// shared by the machine with the peripherals; `kick` asks the machine to
@@ -90,6 +92,7 @@ pub mod irq {
     pub const TIMER0_0: u32 = 0;
     pub const TIMER1_0: u32 = 4;
     pub const DMA_0: u32 = 10;
+    pub const USBCTRL: u32 = 14;
     pub const PIO0_0: u32 = 15;
     pub const IO_BANK0: u32 = 21;
     pub const SIO_FIFO: u32 = 25;
@@ -321,8 +324,7 @@ pub struct Peripherals {
     pub otp: Otp,
     pub powman: Powman,
     pub bootram: BootRam,
-    /// The USB controller's DPRAM, memory only.
-    pub dpram: Vec<u8>,
+    pub usb: Usb,
     /// The blocks not modelled, by base.
     other: BTreeMap<u32, RegFile>,
     /// The registers of modelled blocks not modelled themselves (the
@@ -364,7 +366,6 @@ fn other_blocks(package_sel: u32) -> BTreeMap<u32, RegFile> {
         (OTP, RegFile::with(&[(0x128, OTP_USR_DCTRL)])),
         (GLITCH_DETECTOR, RegFile::default()),
         (TBMAN, RegFile::with(&[(0x00, 0x5)])),
-        (USBCTRL_REGS, RegFile::default()),
         (XIP_AUX, RegFile::default()),
         (HSTX_FIFO, RegFile::default()),
         (CORESIGHT_TRACE, RegFile::default()),
@@ -419,7 +420,7 @@ fn reset_bit_of(base: u32) -> Option<u32> {
 
 /// The blocks that keep what is written which RESETS returns to their reset
 /// values: each block's bit and base.
-const REGFILE_RESETS: [(u32, u32); 10] = [
+const REGFILE_RESETS: [(u32, u32); 9] = [
     (reset_bit::ADC, ADC),
     (reset_bit::BUSCTRL, BUSCTRL),
     (reset_bit::HSTX, HSTX_CTRL),
@@ -429,7 +430,6 @@ const REGFILE_RESETS: [(u32, u32); 10] = [
     (reset_bit::SPI1, SPI1),
     (reset_bit::SYSCFG, SYSCFG),
     (reset_bit::TRNG, TRNG),
-    (reset_bit::USBCTRL, USBCTRL_REGS),
 ];
 
 impl Peripherals {
@@ -454,7 +454,7 @@ impl Peripherals {
             otp: Otp::new(chip_id),
             powman: Powman::default(),
             bootram: BootRam::default(),
-            dpram: vec![0; DPRAM_SIZE],
+            usb: Usb::default(),
             other: other_blocks(package_sel),
             seen: Default::default(),
             held: Default::default(),
@@ -493,7 +493,7 @@ impl Peripherals {
             pio.reset();
         }
         self.bootram = BootRam::default();
-        self.dpram.fill(0);
+        self.usb.reset(self.clock.now());
         self.other = other_blocks(self.package_sel);
         self.reset_request = None;
         self.powman
@@ -566,7 +566,10 @@ impl Peripherals {
         if bits & reset_bit::DMA != 0 {
             self.dma = Dma::default();
         }
-        for (i, bit) in [reset_bit::PIO0, reset_bit::PIO1, reset_bit::PIO2].into_iter().enumerate() {
+        for (i, bit) in [reset_bit::PIO0, reset_bit::PIO1, reset_bit::PIO2]
+            .into_iter()
+            .enumerate()
+        {
             if bits & bit != 0 {
                 self.pio[i].reset();
             }
@@ -584,7 +587,7 @@ impl Peripherals {
             self.uart[1].reset();
         }
         if bits & reset_bit::USBCTRL != 0 {
-            self.dpram.fill(0);
+            self.usb.reset(self.clock.now());
         }
         let fresh = other_blocks(self.package_sel);
         for (bit, base) in REGFILE_RESETS {
@@ -624,10 +627,8 @@ impl Peripherals {
     pub fn read(&mut self, address: u32, size: u32, ctx: &mut Ctx) -> Option<u32> {
         let (base, _, offset) = Self::decode(address)?;
         if base == USBCTRL_DPRAM {
-            let o = offset as usize;
-            let mut bytes = [0u8; 4];
-            bytes[..size as usize].copy_from_slice(&self.dpram[o..o + size as usize]);
-            return Some(u32::from_le_bytes(bytes));
+            let word = self.usb.dpram_read(offset);
+            return Some(regfile::sub_read(word, offset, size));
         }
         if base == OTP_DATA {
             let word = self.otp.read(offset & !3)?;
@@ -658,9 +659,8 @@ impl Peripherals {
         match base {
             // memory: only the bytes written
             USBCTRL_DPRAM => {
-                let o = offset as usize;
-                let n = size as usize;
-                self.dpram[o..o + n].copy_from_slice(&value.to_le_bytes()[..n]);
+                self.usb.dpram_write(offset, size, value, ctx.now);
+                self.clock.kick.store(true, Ordering::Relaxed);
                 return true;
             }
             // read-only
@@ -723,6 +723,7 @@ impl Peripherals {
             I2C0 => self.i2c[0].peek(offset),
             I2C1 => self.i2c[1].peek(offset),
             DMA => self.dma.peek(offset),
+            USBCTRL_REGS => self.usb.peek(offset),
             PIO0 | PIO1 | PIO2 => self.pio[pio_index(base)].peek(offset),
             POWMAN => self.powman.read(offset),
             BOOTRAM => self.bootram.peek(offset),
@@ -764,7 +765,7 @@ impl Peripherals {
             CLOCKS | XOSC | ROSC | PLL_SYS | PLL_USB => self.clocks.read(base, offset),
             IO_BANK0 | IO_QSPI | PADS_BANK0 | PADS_QSPI => self.io.read(base, offset, &self.sio),
             BOOTRAM => self.bootram.read(offset),
-            RESETS | TICKS | POWMAN | DMA => self.peek_reg(base, offset),
+            RESETS | TICKS | POWMAN | DMA | USBCTRL_REGS => self.peek_reg(base, offset),
             _ => {
                 let value = self.peek_reg(base, offset);
                 self.note(base, offset);
@@ -819,6 +820,7 @@ impl Peripherals {
             I2C0 => self.i2c[0].write(offset, value, ctx.now, &freqs),
             I2C1 => self.i2c[1].write(offset, value, ctx.now, &freqs),
             DMA => self.dma.write(offset, value),
+            USBCTRL_REGS => self.usb.write(offset, value, ctx.now),
             PIO0 | PIO1 | PIO2 => {
                 let i = pio_index(base);
                 self.pio[i].inputs = self.io.pio_inputs(&self.sio, self.pio[i].gpiobase());
@@ -898,6 +900,7 @@ impl Peripherals {
             at(i2c.update(now, &freqs));
         }
         self.update_pios(now, &freqs, &mut at);
+        at(self.usb.update(now));
         // the DMA moves what the peripherals ask for; then they move on
         if self.dma.busy() {
             self.run_dma(now, mem);
@@ -913,6 +916,8 @@ impl Peripherals {
             self.log
                 .extend(notes.into_iter().map(|n| format!("PIO{i}: {n}")));
         }
+        let notes = self.usb.take_notes();
+        self.log.extend(notes);
         next
     }
 
@@ -941,7 +946,13 @@ impl Peripherals {
         }
     }
 
-    fn dma_read(&mut self, address: u32, size: u32, mem: &mut dyn Memory, ctx: &mut Ctx) -> (u32, bool) {
+    fn dma_read(
+        &mut self,
+        address: u32,
+        size: u32,
+        mem: &mut dyn Memory,
+        ctx: &mut Ctx,
+    ) -> (u32, bool) {
         if Self::decode(address).is_some() {
             return match self.read(address, size, ctx) {
                 Some(value) => (value, true),
@@ -1008,6 +1019,9 @@ impl Peripherals {
         }
         for (i, line) in self.dma.irq().into_iter().enumerate() {
             lines |= u64::from(line) << (irq::DMA_0 + i as u32);
+        }
+        if self.usb.irq() {
+            lines |= 1 << irq::USBCTRL;
         }
         if self.io.irq_bank0() {
             lines |= 1 << irq::IO_BANK0;

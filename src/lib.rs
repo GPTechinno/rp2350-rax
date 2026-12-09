@@ -11,6 +11,7 @@
 //! ([`rom`]), whose API functions the machine serves natively.
 
 pub mod devices;
+pub mod host;
 pub mod machine;
 pub mod rom;
 

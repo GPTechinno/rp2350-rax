@@ -337,7 +337,10 @@ mod tests {
         dma.write(0x40 + 0x10, CTRL_EN | (0x3F << 17) | (1 << 13));
         dma.write(0x404, 1);
         dma.write(0x414, 2);
-        dma.write(0x0C, CTRL_EN | (2 << 2) | CTRL_INCR_READ | CTRL_INCR_WRITE | (0x3F << 17) | (1 << 13));
+        dma.write(
+            0x0C,
+            CTRL_EN | (2 << 2) | CTRL_INCR_READ | CTRL_INCR_WRITE | (0x3F << 17) | (1 << 13),
+        );
         let mut moves = Vec::new();
         while let Some((n, read, write, size)) = dma.next_transfer(|_| true) {
             moves.push((n, read, write, size));

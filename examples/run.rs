@@ -3,7 +3,8 @@
 //! send, the changes of the GPIOs, the first accesses to peripherals not
 //! modelled, and why it stopped.
 //!
-//! run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] ELF
+//! run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK]
+//!     [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]... ELF
 //!
 //! `--pins` takes the mask of the GPIOs whose changes are printed (hex, all
 //! of them by default).
@@ -95,13 +96,21 @@ impl I2cDevice for Registers {
 fn parse_i2c(spec: &str) -> Result<(usize, u8, Registers), String> {
     let usage = || format!("--i2c BUS:ADDR[:REG=HEX,...], not {spec}");
     let mut parts = spec.splitn(3, ':');
-    let bus = parts.next().and_then(|b| b.parse().ok()).ok_or_else(usage)?;
+    let bus = parts
+        .next()
+        .and_then(|b| b.parse().ok())
+        .ok_or_else(usage)?;
     let addr = parts
         .next()
         .and_then(|a| u8::from_str_radix(a.trim_start_matches("0x"), 16).ok())
         .ok_or_else(usage)?;
     let mut regs = BTreeMap::new();
-    for item in parts.next().unwrap_or("").split(',').filter(|s| !s.is_empty()) {
+    for item in parts
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+    {
         let (reg, data) = item.split_once('=').ok_or_else(usage)?;
         let reg = u8::from_str_radix(reg.trim_start_matches("0x"), 16).map_err(|_| usage())?;
         let bytes = (0..data.len() / 2)
@@ -119,6 +128,19 @@ fn parse_i2c(spec: &str) -> Result<(usize, u8, Registers), String> {
     Ok((bus, addr, device))
 }
 
+/// `PORT:HEX`: a port and its bytes.
+fn parse_port_hex(spec: &str) -> Result<(usize, Vec<u8>), String> {
+    let usage = || format!("PORT:HEX, not {spec}");
+    let (port, data) = spec.split_once(':').ok_or_else(usage)?;
+    let port = port.parse().map_err(|_| usage())?;
+    let data = data.replace(' ', "");
+    let bytes = (0..data.len() / 2)
+        .map(|i| u8::from_str_radix(&data[2 * i..2 * i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| usage())?;
+    Ok((port, bytes))
+}
+
 fn main() -> Result<(), String> {
     let mut ms = 1000u64;
     let mut fast = false;
@@ -126,6 +148,9 @@ fn main() -> Result<(), String> {
     let mut variant = Variant::B;
     let mut pins = u64::MAX;
     let mut i2c = Vec::new();
+    // what the USB host sends, once the device is configured: port, bytes,
+    // whether a frame
+    let mut sends: Vec<(usize, Vec<u8>, bool)> = Vec::new();
     let mut elf_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -145,7 +170,17 @@ fn main() -> Result<(), String> {
                     _ => return Err("--variant A|B".into()),
                 }
             }
-            "--i2c" => i2c.push(parse_i2c(&args.next().ok_or("--i2c BUS:ADDR[:REG=HEX,...]")?)?),
+            "--send" | "--frame" => {
+                let spec = args.next().ok_or("--send|--frame PORT:HEX")?;
+                sends.push((
+                    parse_port_hex(&spec)?.0,
+                    parse_port_hex(&spec)?.1,
+                    arg == "--frame",
+                ));
+            }
+            "--i2c" => i2c.push(parse_i2c(
+                &args.next().ok_or("--i2c BUS:ADDR[:REG=HEX,...]")?,
+            )?),
             "--pins" => {
                 let mask = args.next().ok_or("--pins MASK")?;
                 pins = u64::from_str_radix(mask.trim_start_matches("0x"), 16)
@@ -155,7 +190,7 @@ fn main() -> Result<(), String> {
         }
     }
     let elf_path = elf_path
-        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] [--i2c BUS:ADDR[:REG=HEX,...]]... ELF")?;
+        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] [--i2c BUS:ADDR[:REG=HEX,...]]... [--send PORT:HEX]... [--frame PORT:HEX]... ELF")?;
     let elf = std::fs::read(&elf_path).map_err(|e| format!("{elf_path}: {e}"))?;
 
     let table = Table::parse(&elf).ok().flatten();
@@ -168,14 +203,16 @@ fn main() -> Result<(), String> {
     chip.set_fast(fast);
     chip.periph().io.watch(pins);
     for (bus, addr, device) in i2c {
-        chip.periph().i2c[bus.min(1)].bus.insert(addr, Box::new(device));
+        chip.periph().i2c[bus.min(1)]
+            .bus
+            .insert(addr, Box::new(device));
     }
 
     let started = Instant::now();
     let mut logged = 0;
     let mut stop = None;
     let mut last_levels = 0u64;
-    for _ in 0..ms {
+    for elapsed_ms in 1..=ms {
         let event = chip.run_for(PS_PER_MS);
         let now_ms = chip.now() as f64 / PS_PER_MS as f64;
         if let Some(rtt) = rtt {
@@ -230,6 +267,37 @@ fn main() -> Result<(), String> {
                         "low"
                     }
                 );
+            }
+        }
+        let host = &mut p.usb.host;
+        if host.configured() {
+            // one --send or --frame every 10 ms, as a program waiting for each
+            // answer
+            if elapsed_ms.is_multiple_of(10) && !sends.is_empty() {
+                let (port, bytes, frame) = sends.remove(0);
+                println!(
+                    "{now_ms:>10.3} ms  host sends {} to port {port}: {}",
+                    if frame { "a frame" } else { "bytes" },
+                    hex(&bytes)
+                );
+                if frame {
+                    host.send_frame(port, &bytes);
+                } else {
+                    host.send(port, &bytes);
+                }
+            }
+            for n in 0..host.ports.len() {
+                for frame in host.take_frames(n) {
+                    println!(
+                        "{now_ms:>10.3} ms  port {n} frame: {} \"{}\"",
+                        hex(&frame),
+                        text(&frame)
+                    );
+                }
+                let got = host.take_received(n);
+                if !got.is_empty() {
+                    println!("{now_ms:>10.3} ms  port {n} received: {}", hex(&got));
+                }
             }
         }
         for line in &p.log[logged..] {

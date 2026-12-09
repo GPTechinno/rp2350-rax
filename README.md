@@ -6,9 +6,10 @@ memory map and peripheral models, booted as the chip's boot ROM boots a flash im
 IMAGE_DEF block in the flash's first 4 KB.
 
 It was made to run the RP2350B hashboard firmware of the Braiins Forge Axe board emulator
-(embassy-rp 0.10, `thumbv8m.main-none-eabihf`). It is at its first stage: the core, the boot, the
-clocks, the timers, the GPIO, the UARTs, I2C, the DMA and the PIOs; USB, SPI, the TRNG and the
-flash's programming come next.
+(embassy-rp 0.10, `thumbv8m.main-none-eabihf`): the core, the boot, the clocks, the timers, the
+GPIO, the UARTs, I2C, the DMA, the PIOs, and the USB controller in device mode with a USB host on
+its port, which enumerates the device and drives its CDC-ACM ports and its vendor interfaces'
+postcard-rpc frames.
 
 ## The boot ROM
 
@@ -53,7 +54,10 @@ each register not modelled, and the speed. `--variant A` makes it an RP2350A (30
 `--flash MB` sets the flash's size (16 MB by default), `--pins MASK` the GPIOs whose changes are
 printed. `--i2c BUS:ADDR[:REG=HEX,...]` puts a device of registers on I2C0 or I2C1: the first byte
 written to it chooses a register, the next ones are its bytes; a read gives them in turn, 0xFF past
-them, as `--i2c 1:71:20=01,FC=F001` preloads two.
+them, as `--i2c 1:71:20=01,FC=F001` preloads two. The USB host's notes (the device it
+configured) are printed; once the device is configured, `--send PORT:HEX` writes bytes to a CDC-ACM
+port and `--frame PORT:HEX` a frame to a vendor interface's port, one every 10 ms, and what the
+ports receive is printed.
 
 `test-firmware/` is a cargo project of its own (embassy-rp 0.10 on an RP2350B,
 `thumbv8m.main-none-eabihf`):
@@ -95,7 +99,7 @@ MIPS), the same 18,719,406 instructions either way; the FPU's instructions run w
 - **Memory**: the ROM, the flash on the QMI's chip select 0 in the XIP windows at 0x1000_0000,
   0x1400_0000 and 0x1C00_0000 (served directly, repeating every flash size in their first 16 MB;
   no cache, no address translation), the cache maintenance window taking writes to no effect, the
-  520 KB of SRAM, the boot RAM and its boot locks, the USB DPRAM as memory.
+  520 KB of SRAM, the boot RAM and its boot locks.
 - **Peripheral bus**: the atomic XOR, set and clear aliases; narrow writes replicated across the
   register; a block RESETS holds in reset ignores writes (the first one reported) and keeps its
   reset values.
@@ -111,7 +115,8 @@ MIPS), the same 18,719,406 instructions either way; the FPU's instructions run w
   the registers kept across chip resets.
 - **SIO**: CPUID, GPIO_IN, GPIO_HI_IN (GPIO32-47, the QSPI pins), the outputs and output enables
   with their set, clear and XOR registers, the FIFOs (4 deep), the spinlocks, the doorbells.
-- **GPIO**: 48 pins on the RP2350B, 30 on the RP2350A; function select (SIO, UART TX idling high),
+- **GPIO**: 48 pins on the RP2350B, 30 on the RP2350A; function select (SIO, PIO, UART TX idling
+  high),
   output, output-enable and input overrides, pads (pulls, input enable, output disable) and their
   isolation latches (ISO: the pad keeps what it presented), level and edge interrupts on
   IO_IRQ_BANK0 with IRQSUMMARY; the board drives inputs and watches levels. The QSPI pins' SS
@@ -134,17 +139,27 @@ MIPS), the same 18,719,406 instructions either way; the FPU's instructions run w
   `io.take_events()`. The IRQ flags of the neighbouring PIOs are not reached.
 - **OTP**: the ECC and raw read aliases (and their guarded views), rows of 16 bits with their
   modified Hamming ECC; the chip's ID in rows 0-3 (`Config::chip_id`).
+- **USB**: the controller in device mode and its DPRAM (endpoint 0 and the endpoint buffers, buffer
+  control, BUFF_STATUS, SETUP_REC, BUS_RESET, RX_SHORT_PACKET, stalls), shown on the bus once
+  enabled, out of isolation (MAIN_CTRL.PHY_ISO), muxed to the PHY and pulled up; VBUS detected
+  unless USB_PWR overrides it low. The host (`host::Host`): connection, reset, enumeration
+  (descriptors, address, strings, configuration), CDC-ACM ports (line coding, DTR and RTS, bulk OUT
+  and IN), vendor interfaces' bulk endpoints carrying frames, each a transfer ended by a short
+  packet (postcard-rpc's USB transport); a transaction takes the time of its bytes at 12 Mbit/s.
+  With `Usb::external_host`, the host stays idle and another emulator's host drives the device's
+  transactions (`usb::Device`, through `Rp2350::periph_handle`).
 - **SYSINFO**: CHIP_ID of an RP2350 A2, PACKAGE_SEL of the variant, PLATFORM.
-- Registers that keep what is written, the first access to each reported: SPI, ADC, PWM, USB, HSTX, TRNG, SHA-256, QMI (ATRANS at their reset values), XIP_CTRL, ACCESSCTRL, SYSCFG,
-  PSM, BUSCTRL, TBMAN, the glitch detector, the OTP's control block, the SIO's interpolators, its
-  RISC-V platform timer and its TMDS encoder.
+- Registers that keep what is written, the first access to each reported: SPI, ADC, PWM, HSTX,
+  TRNG, SHA-256, QMI (ATRANS at their reset values), XIP_CTRL, ACCESSCTRL, SYSCFG, PSM, BUSCTRL,
+  TBMAN, the glitch detector, the OTP's control block, the SIO's interpolators, its RISC-V
+  platform timer and its TMDS encoder.
 
 ## Not modelled yet
 
-SPI, ADC, PWM, the USB controller, HSTX, the TRNG and SHA-256, the always-on
-timer, the flash's programming (the QMI's direct mode and the ROM's flash functions) and
-`otp_access`, the XIP cache and address translation, PSRAM on chip select 1, the GPIO and
-double-precision coprocessors, the Security Extension, core 1, the Hazard3 RISC-V cores.
+SPI, ADC, PWM, the USB controller in host mode, HSTX, the TRNG and SHA-256, the always-on timer,
+the flash's programming (the QMI's direct mode and the ROM's flash functions) and `otp_access`, the
+XIP cache and address translation, PSRAM on chip select 1, the GPIO and double-precision
+coprocessors, the Security Extension, core 1, the Hazard3 RISC-V cores.
 
 ## Building
 
