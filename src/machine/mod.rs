@@ -355,6 +355,10 @@ impl Rp2350 {
             return Some(event);
         }
         let end = self.now.saturating_add(duration);
+        // the board may have given the peripherals work between two runs (a
+        // character arriving on a UART, a pin's level): their next event
+        // first
+        self.service();
         while self.now < end {
             if self.usb_boot {
                 // the core does not run: the peripherals go on
