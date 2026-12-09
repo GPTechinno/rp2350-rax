@@ -134,10 +134,11 @@ double-precision coprocessors, the Security Extension, core 1, the Hazard3 RISC-
 
 ## Building
 
-rax comes by path from `../../upstream/rax`, the fork's `feat/cortex-m33` branch (the Cortex-M33's
-FPU, the Armv8-M load-acquire and store-release instructions and stack limit registers, CCR's
-Armv8-M reset value), until that branch is pushed. A devenv (Rust with the
-`thumbv8m.main-none-eabihf` target, to build firmware for it), kept out of git.
+rax comes by git from a commit of the fork's `feat/cortex-m33` branch (rax's fast loop, the
+Cortex-M33's FPU, the Armv8-M load-acquire and store-release instructions and stack limit
+registers, CCR's Armv8-M reset value), named by its `rev` in `Cargo.toml`, so that a crate taking
+this one builds the rax it was tested with. A devenv (Rust with the `thumbv8m.main-none-eabihf`
+target, to build firmware for it), kept out of git.
 
 ## License
 

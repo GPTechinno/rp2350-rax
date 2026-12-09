@@ -819,6 +819,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "rax"
 version = "0.1.0"
+source = "git+https://github.com/Georges760/rax?rev=918646e2a01c5e78a28bffba1a316bf8b50b8247#918646e2a01c5e78a28bffba1a316bf8b50b8247"
 dependencies = [
  "bitflags",
  "clap",

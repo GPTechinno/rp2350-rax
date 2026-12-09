@@ -11,10 +11,10 @@ categories = ["emulators", "embedded", "simulation"]
 exclude = ["/test-firmware"]
 
 [dependencies]
-# rax with the Cortex-M33's additions (FPv5-SP-D16, the Armv8-M load-acquire and store-release
-# instructions, the stack limit registers), the fork's `feat/cortex-m33` branch, by path until
-# that branch is pushed
-rax = { path = "../../upstream/rax", default-features = false }
+# rax with its Cortex-M additions not upstream yet (the fast loop, the Cortex-M33's FPU, the
+# Armv8-M load-acquire and store-release instructions and stack limit registers), at a commit of
+# the fork's `feat/cortex-m33` branch; a version replaces it once rax is on crates.io
+rax = { git = "https://github.com/Georges760/rax", rev = "918646e2a01c5e78a28bffba1a316bf8b50b8247", default-features = false }
 goblin = "0.10"
 
 [dev-dependencies]
