@@ -1,0 +1,37 @@
+[package]
+name = "rp2350-rax-test-firmware"
+version = "0.1.0"
+edition = "2024"
+description = "A firmware for rp2350-rax's tests: embassy-rp on an RP2350B, a log every second, a GPIO above 31 and UART0"
+license = "MIT"
+publish = false
+
+# its own workspace, apart from the emulator's
+[workspace]
+
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["inline-asm"] }
+cortex-m-rt = "0.7.5"
+defmt = "1.0"
+defmt-rtt = "1.0"
+embassy-executor = { version = "0.10", features = [
+    "platform-cortex-m",
+    "executor-thread",
+    "defmt",
+] }
+embassy-rp = { version = "0.10", features = [
+    "rp235xb",
+    "defmt",
+    "unstable-pac",
+    "time-driver",
+    "critical-section-impl",
+] }
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+
+[profile.release]
+debug = 2
+lto = true
+opt-level = "s"
+codegen-units = 1
+incremental = false

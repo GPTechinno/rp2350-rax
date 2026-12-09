@@ -1,0 +1,21 @@
+[package]
+name = "rp2350-rax"
+version = "0.1.0"
+edition = "2024"
+description = "RP2350 SoC emulator: rax's Cortex-M core as the RP2350's Cortex-M33, the memory map, the boot ROM's services and the peripheral models"
+license = "MIT"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+readme = "README.md"
+keywords = ["rp2350", "raspberry-pi", "emulator", "cortex-m"]
+categories = ["emulators", "embedded", "simulation"]
+exclude = ["/test-firmware"]
+
+[dependencies]
+# rax with the Cortex-M33's additions (FPv5-SP-D16, the Armv8-M load-acquire and store-release
+# instructions, the stack limit registers), the fork's `feat/cortex-m33` branch, by path until
+# that branch is pushed
+rax = { path = "../../upstream/rax", default-features = false }
+goblin = "0.10"
+
+[dev-dependencies]
+defmt-decoder = "1.2"
