@@ -17,9 +17,11 @@
 //! that made it.
 
 pub mod clocks;
+pub mod dma;
 pub mod gpio;
 pub mod i2c;
 pub mod otp;
+pub mod pio;
 pub mod powman;
 pub mod regfile;
 pub mod sio;
@@ -31,9 +33,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clocks::{Clocks, Freqs, Resets, Ticks, Watchdog, reset_bit, tick};
+use dma::Dma;
 use gpio::Io;
 use i2c::I2c;
 use otp::Otp;
+use pio::Pio;
 use powman::{Powman, chip_reset};
 use regfile::RegFile;
 use sio::Sio;
@@ -60,6 +64,15 @@ impl Clock {
     }
 }
 
+/// Memory as the DMA sees it, apart from the peripherals: the ROM, the
+/// flash through the XIP, the SRAM.
+pub trait Memory {
+    /// Reads `buf.len()` bytes at `address`; `false` if nothing is there.
+    fn read(&mut self, address: u32, buf: &mut [u8]) -> bool;
+    /// Writes `data` at `address`; `false` if nothing writable is there.
+    fn write(&mut self, address: u32, data: &[u8]) -> bool;
+}
+
 /// What an access to a peripheral may need of the machine.
 pub struct Ctx {
     /// Virtual time, picoseconds.
@@ -76,6 +89,8 @@ impl Ctx {
 pub mod irq {
     pub const TIMER0_0: u32 = 0;
     pub const TIMER1_0: u32 = 4;
+    pub const DMA_0: u32 = 10;
+    pub const PIO0_0: u32 = 15;
     pub const IO_BANK0: u32 = 21;
     pub const SIO_FIFO: u32 = 25;
     pub const SIO_BELL: u32 = 26;
@@ -301,6 +316,8 @@ pub struct Peripherals {
     pub io: Io,
     pub uart: [Uart; 2],
     pub i2c: [I2c; 2],
+    pub dma: Dma,
+    pub pio: [Pio; 3],
     pub otp: Otp,
     pub powman: Powman,
     pub bootram: BootRam,
@@ -347,17 +364,22 @@ fn other_blocks(package_sel: u32) -> BTreeMap<u32, RegFile> {
         (OTP, RegFile::with(&[(0x128, OTP_USR_DCTRL)])),
         (GLITCH_DETECTOR, RegFile::default()),
         (TBMAN, RegFile::with(&[(0x00, 0x5)])),
-        (DMA, RegFile::default()),
         (USBCTRL_REGS, RegFile::default()),
-        (PIO0, RegFile::default()),
-        (PIO1, RegFile::default()),
-        (PIO2, RegFile::default()),
         (XIP_AUX, RegFile::default()),
         (HSTX_FIFO, RegFile::default()),
         (CORESIGHT_TRACE, RegFile::default()),
     ]
     .into_iter()
     .collect()
+}
+
+/// PIO0, PIO1 or PIO2's index.
+fn pio_index(base: u32) -> usize {
+    match base {
+        PIO0 => 0,
+        PIO1 => 1,
+        _ => 2,
+    }
 }
 
 /// The RESETS bit of the block at `base`, if RESETS holds it.
@@ -397,14 +419,10 @@ fn reset_bit_of(base: u32) -> Option<u32> {
 
 /// The blocks that keep what is written which RESETS returns to their reset
 /// values: each block's bit and base.
-const REGFILE_RESETS: [(u32, u32); 14] = [
+const REGFILE_RESETS: [(u32, u32); 10] = [
     (reset_bit::ADC, ADC),
     (reset_bit::BUSCTRL, BUSCTRL),
-    (reset_bit::DMA, DMA),
     (reset_bit::HSTX, HSTX_CTRL),
-    (reset_bit::PIO0, PIO0),
-    (reset_bit::PIO1, PIO1),
-    (reset_bit::PIO2, PIO2),
     (reset_bit::PWM, PWM),
     (reset_bit::SHA256, SHA256),
     (reset_bit::SPI0, SPI0),
@@ -431,6 +449,8 @@ impl Peripherals {
             io: Io::new(pins),
             uart: [Uart::default(), Uart::default()],
             i2c: [I2c::default(), I2c::default()],
+            dma: Dma::default(),
+            pio: [Pio::default(), Pio::default(), Pio::default()],
             otp: Otp::new(chip_id),
             powman: Powman::default(),
             bootram: BootRam::default(),
@@ -467,6 +487,10 @@ impl Peripherals {
         }
         for i2c in &mut self.i2c {
             i2c.reset();
+        }
+        self.dma = Dma::default();
+        for pio in &mut self.pio {
+            pio.reset();
         }
         self.bootram = BootRam::default();
         self.dpram.fill(0);
@@ -538,6 +562,14 @@ impl Peripherals {
         }
         if bits & reset_bit::TIMER1 != 0 {
             self.timer[1] = Timer::default();
+        }
+        if bits & reset_bit::DMA != 0 {
+            self.dma = Dma::default();
+        }
+        for (i, bit) in [reset_bit::PIO0, reset_bit::PIO1, reset_bit::PIO2].into_iter().enumerate() {
+            if bits & bit != 0 {
+                self.pio[i].reset();
+            }
         }
         if bits & reset_bit::I2C0 != 0 {
             self.i2c[0].reset();
@@ -690,6 +722,8 @@ impl Peripherals {
             UART1 => self.uart[1].peek(offset),
             I2C0 => self.i2c[0].peek(offset),
             I2C1 => self.i2c[1].peek(offset),
+            DMA => self.dma.peek(offset),
+            PIO0 | PIO1 | PIO2 => self.pio[pio_index(base)].peek(offset),
             POWMAN => self.powman.read(offset),
             BOOTRAM => self.bootram.peek(offset),
             _ => self.other.get(&base).map_or(0, |r| r.get(offset)),
@@ -711,6 +745,13 @@ impl Peripherals {
             UART1 => self.uart[1].read(offset, ctx.now, &freqs),
             I2C0 => self.i2c[0].read(offset, ctx.now, &freqs),
             I2C1 => self.i2c[1].read(offset, ctx.now, &freqs),
+            PIO0 | PIO1 | PIO2 => {
+                let i = pio_index(base);
+                self.pio[i].inputs = self.io.pio_inputs(&self.sio, self.pio[i].gpiobase());
+                let value = self.pio[i].read(offset, ctx.now, &freqs);
+                self.io.outputs_changed(ctx.now, &self.sio, &mut self.pio);
+                value
+            }
             TIMER0 | TIMER1 => {
                 let n = usize::from(base == TIMER1);
                 let source = self.timer_source(n, &freqs);
@@ -723,7 +764,7 @@ impl Peripherals {
             CLOCKS | XOSC | ROSC | PLL_SYS | PLL_USB => self.clocks.read(base, offset),
             IO_BANK0 | IO_QSPI | PADS_BANK0 | PADS_QSPI => self.io.read(base, offset, &self.sio),
             BOOTRAM => self.bootram.read(offset),
-            RESETS | TICKS | POWMAN => self.peek_reg(base, offset),
+            RESETS | TICKS | POWMAN | DMA => self.peek_reg(base, offset),
             _ => {
                 let value = self.peek_reg(base, offset);
                 self.note(base, offset);
@@ -741,7 +782,7 @@ impl Peripherals {
                 }
                 self.sio.write(offset, value);
                 // the outputs of the SIO's GPIO may have changed
-                self.io.outputs_changed(ctx.now, &self.sio);
+                self.io.outputs_changed(ctx.now, &self.sio, &mut self.pio);
             }
             RESETS => {
                 let asserted = self.resets.write(offset, value);
@@ -777,6 +818,13 @@ impl Peripherals {
             UART1 => self.uart[1].write(offset, value, ctx.now, &freqs),
             I2C0 => self.i2c[0].write(offset, value, ctx.now, &freqs),
             I2C1 => self.i2c[1].write(offset, value, ctx.now, &freqs),
+            DMA => self.dma.write(offset, value),
+            PIO0 | PIO1 | PIO2 => {
+                let i = pio_index(base);
+                self.pio[i].inputs = self.io.pio_inputs(&self.sio, self.pio[i].gpiobase());
+                self.pio[i].write(offset, value, ctx.now, &freqs);
+                self.io.outputs_changed(ctx.now, &self.sio, &mut self.pio);
+            }
             POWMAN => {
                 if self.powman.write(offset, value) {
                     let pc = self.clock.pc();
@@ -823,9 +871,9 @@ impl Peripherals {
         ));
     }
 
-    /// Advances the peripherals to `now`; returns the time of the next thing
-    /// to happen.
-    pub fn update(&mut self, now: u64) -> Option<u64> {
+    /// Advances the peripherals to `now`: their transfers, the DMA (through
+    /// `mem`); returns the time of the next thing to happen.
+    pub fn update(&mut self, now: u64, mem: &mut dyn Memory) -> Option<u64> {
         let freqs = self.freqs();
         let mut next: Option<u64> = None;
         let mut at = |t: Option<u64>| {
@@ -849,14 +897,118 @@ impl Peripherals {
         for i2c in &mut self.i2c {
             at(i2c.update(now, &freqs));
         }
-        self.io.outputs_changed(now, &self.sio);
+        self.update_pios(now, &freqs, &mut at);
+        // the DMA moves what the peripherals ask for; then they move on
+        if self.dma.busy() {
+            self.run_dma(now, mem);
+            self.update_pios(now, &freqs, &mut at);
+            if self.dma.busy() {
+                // paced by a peripheral, or the timers: look again soon
+                at(Some(now + 1_000_000));
+            }
+        }
+        self.io.outputs_changed(now, &self.sio, &mut self.pio);
+        for i in 0..3 {
+            let notes = self.pio[i].take_notes();
+            self.log
+                .extend(notes.into_iter().map(|n| format!("PIO{i}: {n}")));
+        }
         next
+    }
+
+    fn update_pios(&mut self, now: u64, freqs: &Freqs, at: &mut impl FnMut(Option<u64>)) {
+        for i in 0..3 {
+            self.pio[i].inputs = self.io.pio_inputs(&self.sio, self.pio[i].gpiobase());
+            at(self.pio[i].update(now, freqs));
+        }
+    }
+
+    /// Runs the DMA's channels as far as their data requests allow.
+    fn run_dma(&mut self, now: u64, mem: &mut dyn Memory) {
+        // the transfers of a channel, word by word, so that a paced one
+        // stops when its peripheral does
+        for _ in 0..4096 {
+            let dreqs: Vec<bool> = (0..64).map(|t| self.dreq(t)).collect();
+            let Some((ch, read, write, size)) = self.dma.next_transfer(|treq| dreqs[treq as usize])
+            else {
+                break;
+            };
+            let mut ctx = Ctx::at(now);
+            let (value, read_ok) = self.dma_read(read, size, mem, &mut ctx);
+            let value = self.dma.through(ch, value);
+            let write_ok = self.dma_write(write, size, value, mem, &mut ctx);
+            self.dma.transferred(ch, read_ok, write_ok);
+        }
+    }
+
+    fn dma_read(&mut self, address: u32, size: u32, mem: &mut dyn Memory, ctx: &mut Ctx) -> (u32, bool) {
+        if Self::decode(address).is_some() {
+            return match self.read(address, size, ctx) {
+                Some(value) => (value, true),
+                None => (0, false),
+            };
+        }
+        let mut buf = [0u8; 4];
+        let ok = mem.read(address, &mut buf[..size as usize]);
+        if !ok {
+            self.log
+                .push(format!("DMA read from {address:#010x}: nothing there"));
+        }
+        (u32::from_le_bytes(buf), ok)
+    }
+
+    fn dma_write(
+        &mut self,
+        address: u32,
+        size: u32,
+        value: u32,
+        mem: &mut dyn Memory,
+        ctx: &mut Ctx,
+    ) -> bool {
+        if Self::decode(address).is_some() {
+            return self.write(address, size, value, ctx);
+        }
+        let ok = mem.write(address, &value.to_le_bytes()[..size as usize]);
+        if !ok {
+            self.log
+                .push(format!("DMA write to {address:#010x}: nothing there"));
+        }
+        ok
+    }
+
+    /// Whether the data request `treq` is asserted (datasheet 12.6.4.1).
+    fn dreq(&self, treq: u32) -> bool {
+        let n = treq as usize;
+        match treq {
+            0x00..=0x17 => {
+                let pio = &self.pio[n / 8];
+                if n % 8 < 4 {
+                    pio.tx_dreq(n % 4)
+                } else {
+                    pio.rx_dreq(n % 4)
+                }
+            }
+            0x1C => self.uart[0].tx_dreq(),
+            0x1D => self.uart[0].rx_dreq(),
+            0x1E => self.uart[1].tx_dreq(),
+            0x1F => self.uart[1].rx_dreq(),
+            // the pacing timers (not modelled: always ready), unpaced
+            0x3B..=0x3F => true,
+            _ => false,
+        }
     }
 
     /// The interrupt lines that are high, as a mask by IRQ number.
     pub fn irq_lines(&self) -> u64 {
         let mut lines = u64::from(self.timer[0].irq_lines()) << irq::TIMER0_0;
         lines |= u64::from(self.timer[1].irq_lines()) << irq::TIMER1_0;
+        for (i, [l0, l1]) in self.pio.iter().map(|p| p.irq()).enumerate() {
+            lines |= u64::from(l0) << (irq::PIO0_0 + 2 * i as u32);
+            lines |= u64::from(l1) << (irq::PIO0_0 + 1 + 2 * i as u32);
+        }
+        for (i, line) in self.dma.irq().into_iter().enumerate() {
+            lines |= u64::from(line) << (irq::DMA_0 + i as u32);
+        }
         if self.io.irq_bank0() {
             lines |= 1 << irq::IO_BANK0;
         }

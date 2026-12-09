@@ -7,8 +7,8 @@ IMAGE_DEF block in the flash's first 4 KB.
 
 It was made to run the RP2350B hashboard firmware of the Braiins Forge Axe board emulator
 (embassy-rp 0.10, `thumbv8m.main-none-eabihf`). It is at its first stage: the core, the boot, the
-clocks, the timers, the GPIO, the UARTs and I2C; SPI, DMA, PIO, USB, the TRNG and the flash's
-programming come next.
+clocks, the timers, the GPIO, the UARTs, I2C, the DMA and the PIOs; USB, SPI, the TRNG and the
+flash's programming come next.
 
 ## The boot ROM
 
@@ -122,17 +122,26 @@ MIPS), the same 18,719,406 instructions either way; the FPU's instructions run w
 - **I2C0/1** (DW_apb_i2c master): commands at the bus's pace, START, RESTART, STOP, NACKed address
   or data aborting with TX_ABRT and its source; devices of the board on the bus
   (`devices::i2c::I2cDevice`).
+- **DMA**: sixteen channels, triggers and their null writes, chaining, TRANS_COUNT's modes
+  (TRIGGER_SELF, ENDLESS), IRQ_QUIET, the four interrupt lines, ring wrapping, decrementing
+  addresses, byte swap, the sniffer (CRC-32 and sum), CHAN_ABORT; paced by the PIOs' and UARTs'
+  requests. The pacing timers are not modelled (always ready); the security and MPU registers keep
+  what is written.
+- **PIO0/1/2**: the instructions with the RP2350's (WAIT JMPPIN, MOV to PINDIRS, MOV to and from
+  the RX FIFO as registers), side-set, delays, wrap, autopush and autopull, joined FIFOs, the eight
+  IRQ flags and STATUS of one, IN_COUNT, the clock dividers, SMn_INSTR run at once, GPIOBASE (a PIO
+  reaches GPIO0-31 or GPIO16-47); pin changes kept with their times, for the board's
+  `io.take_events()`. The IRQ flags of the neighbouring PIOs are not reached.
 - **OTP**: the ECC and raw read aliases (and their guarded views), rows of 16 bits with their
   modified Hamming ECC; the chip's ID in rows 0-3 (`Config::chip_id`).
 - **SYSINFO**: CHIP_ID of an RP2350 A2, PACKAGE_SEL of the variant, PLATFORM.
-- Registers that keep what is written, the first access to each reported: SPI, ADC, PWM, DMA, PIO,
-  USB, HSTX, TRNG, SHA-256, QMI (ATRANS at their reset values), XIP_CTRL, ACCESSCTRL, SYSCFG,
+- Registers that keep what is written, the first access to each reported: SPI, ADC, PWM, USB, HSTX, TRNG, SHA-256, QMI (ATRANS at their reset values), XIP_CTRL, ACCESSCTRL, SYSCFG,
   PSM, BUSCTRL, TBMAN, the glitch detector, the OTP's control block, the SIO's interpolators, its
   RISC-V platform timer and its TMDS encoder.
 
 ## Not modelled yet
 
-SPI, ADC, PWM, DMA, the PIOs, the USB controller, HSTX, the TRNG and SHA-256, the always-on
+SPI, ADC, PWM, the USB controller, HSTX, the TRNG and SHA-256, the always-on
 timer, the flash's programming (the QMI's direct mode and the ROM's flash functions) and
 `otp_access`, the XIP cache and address translation, PSRAM on chip select 1, the GPIO and
 double-precision coprocessors, the Security Extension, core 1, the Hazard3 RISC-V cores.

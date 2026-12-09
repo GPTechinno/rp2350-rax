@@ -3,7 +3,7 @@
 //!
 //! Bank 0 has 48 pins on an RP2350B (QFN-80), 30 on an RP2350A (QFN-60),
 //! whose registers exist without pins. A pin's level: what its function
-//! drives when its output is enabled (the SIO, a UART's TX idling high),
+//! drives when its output is enabled (the SIO, a PIO, a UART's TX idling high),
 //! after the overrides and the pad's output disable; otherwise what the
 //! board drives ([`Io::set_input`]), or its pull. While a pad's ISO bit is
 //! set its isolation latches hold the output, output enable and pulls it had
@@ -16,6 +16,7 @@
 //! SS is high while the board does not hold it low (BOOTSEL) and nothing
 //! drives it.
 
+use super::pio::Pio;
 use super::sio::Sio;
 use super::{IO_BANK0, IO_QSPI, PADS_BANK0};
 
@@ -27,6 +28,8 @@ const QSPI_SS: usize = 3;
 const F_UART: u32 = 2;
 const F_SIO: u32 = 5;
 const F_UART_AUX: u32 = 11;
+/// PIO0, PIO1, PIO2.
+const F_PIO: [u32; 3] = [6, 7, 8];
 const F_NULL: u32 = 0x1F;
 /// Pad bits.
 const PAD_PDE: u32 = 1 << 2;
@@ -102,6 +105,8 @@ pub struct Io {
     external: [Option<bool>; MAX_PINS],
     /// Whether the board holds SS low (the BOOTSEL button).
     pub bootsel: bool,
+    /// The PIOs' outputs and output enables on the GPIOs, as last told.
+    pio_pins: [(u64, u64); 3],
     /// The levels at the last look, for the edges.
     last: u64,
     /// The pins whose changes the board sees.
@@ -129,6 +134,7 @@ impl Io {
             qspi_regs: [0; 16],
             external: [None; MAX_PINS],
             bootsel: false,
+            pio_pins: [(0, 0); 3],
             last: 0,
             watch: 0,
             events: Vec::new(),
@@ -230,6 +236,10 @@ impl Io {
                 };
                 (out & 1 != 0, oe & 1 != 0)
             }
+            f if F_PIO.contains(&f) => {
+                let (out, oe) = self.pio_pins[(f - F_PIO[0]) as usize];
+                (out >> pin & 1 != 0, oe >> pin & 1 != 0)
+            }
             f if uart_tx(pin, f) => (true, true),
             _ => (false, false),
         };
@@ -310,10 +320,34 @@ impl Io {
         gpio | ss | (0b1100 << 28)
     }
 
-    /// Takes in the SIO's outputs at `now`: the edges they make, and the
-    /// events of the watched pins.
-    pub fn outputs_changed(&mut self, now: u64, sio: &Sio) {
+    /// Takes in the PIOs' pin changes, in time order, and the SIO's outputs at
+    /// `now`: the edges they make, and the events of the watched pins.
+    pub fn outputs_changed(&mut self, now: u64, sio: &Sio, pio: &mut [Pio; 3]) {
+        let mut changes: Vec<(u64, usize, u64, u64)> = Vec::new();
+        for (i, p) in pio.iter_mut().enumerate() {
+            let base = p.gpiobase();
+            changes.extend(
+                p.take_pin_changes()
+                    .into_iter()
+                    .map(|(t, o, e)| (t, i, u64::from(o) << base, u64::from(e) << base)),
+            );
+        }
+        changes.sort_by_key(|c| c.0);
+        for (t, i, out, oe) in changes {
+            self.pio_pins[i] = (out, oe);
+            self.look(t, sio);
+        }
+        for (i, p) in pio.iter().enumerate() {
+            let (out, oe) = p.pins();
+            let base = p.gpiobase();
+            self.pio_pins[i] = (u64::from(out) << base, u64::from(oe) << base);
+        }
         self.look(now, sio);
+    }
+
+    /// The levels the PIO with GPIOBASE `base` sees on its 32 inputs.
+    pub fn pio_inputs(&self, sio: &Sio, base: u32) -> u32 {
+        (self.levels(sio) >> base) as u32
     }
 
     /// Latches the edges since the last look, and notes the watched pins'
@@ -515,7 +549,7 @@ mod tests {
         io.write(IO_BANK0, 0x248 + 4 * 4, 8 << 4, 0, &sio);
         assert!(!io.irq_bank0());
         io.set_input(33, Some(true));
-        io.outputs_changed(1, &sio);
+        io.outputs_changed(1, &sio, &mut Default::default());
         assert!(io.irq_bank0());
         assert_eq!(io.peek(IO_BANK0, 0x204), 1 << 1, "IRQSUMMARY");
         io.write(IO_BANK0, 0x230 + 4 * 4, 8 << 4, 2, &sio);

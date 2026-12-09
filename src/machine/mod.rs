@@ -37,13 +37,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rax::isa::arm::common::cpu::{ArmCpu, CpuExit};
+use rax::isa::arm::common::memory::ArmMemory;
 use rax::isa::arm::cortex_m::{CortexMCpu, CortexMVariant, Nvic};
 
 use bus::Bus;
 pub use bus::{ROM_SIZE, SRAM_BASE, SRAM_SIZE, XIP_BASE};
 
 use crate::devices::clocks::{Freqs, tick};
-use crate::devices::{Clock, Ctx, PSM, Peripherals, SYSCFG, TICKS, WATCHDOG, irq};
+use crate::devices::{Clock, Ctx, Memory, PSM, Peripherals, SYSCFG, TICKS, WATCHDOG, irq};
 use crate::rom::{self, Stub, WatchdogBoot, reboot};
 
 /// Instructions between two looks at the peripherals.
@@ -471,11 +472,18 @@ impl Rp2350 {
     /// Advances the peripherals, raises the interrupts.
     fn service(&mut self) {
         let periph = self.periph.clone();
-        let (lines, freqs) = {
+        let (lines, written, freqs) = {
             let mut p = periph.lock().unwrap_or_else(|e| e.into_inner());
-            self.next_event = p.update(self.now);
-            (p.irq_lines(), p.freqs())
+            let mut dma = DmaMemory {
+                memory: self.cpu.memory_mut(),
+                written: Vec::new(),
+            };
+            self.next_event = p.update(self.now, &mut dma);
+            (p.irq_lines(), dma.written, p.freqs())
         };
+        for (address, len) in written {
+            self.cpu.note_write(address, len);
+        }
         self.cycle = Freqs::period(freqs.sys).max(1);
         let nvic = self.cpu.nvic_mut();
         for irq in 0..irq::COUNT as u16 {
@@ -617,6 +625,28 @@ impl Rp2350 {
         };
         self.write_u32(desc + 16, wr);
         out
+    }
+}
+
+/// The DMA's view of the memories: plain accesses only (the peripherals are
+/// reached by [`Peripherals`] itself).
+struct DmaMemory<'a> {
+    memory: &'a mut dyn ArmMemory,
+    /// What it wrote: address, length.
+    written: Vec<(u32, u32)>,
+}
+
+impl Memory for DmaMemory<'_> {
+    fn read(&mut self, address: u32, buf: &mut [u8]) -> bool {
+        self.memory.read_plain(u64::from(address), buf)
+    }
+
+    fn write(&mut self, address: u32, data: &[u8]) -> bool {
+        let ok = self.memory.write_plain(u64::from(address), data);
+        if ok {
+            self.written.push((address, data.len() as u32));
+        }
+        ok
     }
 }
 
