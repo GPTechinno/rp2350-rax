@@ -85,8 +85,15 @@ receives (`--uart 0:68656c6c6f` sends it `hello`); a second task counts on an at
   1004.000 ms  UART0 sent at 115207 baud: "tick 1\r\n" (74 69 63 6b 20 31 0d 0a)
 ```
 
-Ten seconds of virtual time take 0.52 s with rax's fast loop (36 MIPS) and 0.78 s without (24
-MIPS), the same 18,719,406 instructions either way; the FPU's instructions run with `step` in both.
+Ten seconds of virtual time take 0.57 s with rax's fast loop (33 MIPS) and 0.82 s without (23
+MIPS), the same 18,728,553 instructions either way; the FPU's instructions run with `step` in both.
+
+The Forge Axe's hashboard firmware (embassy-rp 0.10, postcard-rpc over USB) runs unmodified: with
+`--i2c` devices of registers for its regulator, or none, it probes its I2C bus, drives its LED ring
+(sixteen WS2812, PIO1 and the DMA on GPIO45), and the host enumerates `0000:1337` "GPTechinno"
+"Nebula-HB-ForgeAxe", serial number from the OTP's chip ID, one vendor interface; a `nebula/info`
+request frame (`--frame 0:c0f861d4f5bf80d36201`) comes back with the board's info, "Forge Axe",
+"BM1370", 4.
 
 ## What is modelled
 
