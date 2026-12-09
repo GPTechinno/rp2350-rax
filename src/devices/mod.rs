@@ -18,6 +18,7 @@
 
 pub mod clocks;
 pub mod gpio;
+pub mod i2c;
 pub mod otp;
 pub mod powman;
 pub mod regfile;
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clocks::{Clocks, Freqs, Resets, Ticks, Watchdog, reset_bit, tick};
 use gpio::Io;
+use i2c::I2c;
 use otp::Otp;
 use powman::{Powman, chip_reset};
 use regfile::RegFile;
@@ -79,6 +81,7 @@ pub mod irq {
     pub const SIO_BELL: u32 = 26;
     pub const UART0: u32 = 33;
     pub const UART1: u32 = 34;
+    pub const I2C0: u32 = 36;
     /// The NVIC's interrupt lines.
     pub const COUNT: usize = 52;
 }
@@ -297,6 +300,7 @@ pub struct Peripherals {
     pub sio: Sio,
     pub io: Io,
     pub uart: [Uart; 2],
+    pub i2c: [I2c; 2],
     pub otp: Otp,
     pub powman: Powman,
     pub bootram: BootRam,
@@ -333,8 +337,6 @@ fn other_blocks(package_sel: u32) -> BTreeMap<u32, RegFile> {
         (BUSCTRL, RegFile::default()),
         (SPI0, RegFile::default()),
         (SPI1, RegFile::default()),
-        (I2C0, RegFile::default()),
-        (I2C1, RegFile::default()),
         (ADC, RegFile::default()),
         (PWM, RegFile::default()),
         (HSTX_CTRL, RegFile::default()),
@@ -395,13 +397,11 @@ fn reset_bit_of(base: u32) -> Option<u32> {
 
 /// The blocks that keep what is written which RESETS returns to their reset
 /// values: each block's bit and base.
-const REGFILE_RESETS: [(u32, u32); 16] = [
+const REGFILE_RESETS: [(u32, u32); 14] = [
     (reset_bit::ADC, ADC),
     (reset_bit::BUSCTRL, BUSCTRL),
     (reset_bit::DMA, DMA),
     (reset_bit::HSTX, HSTX_CTRL),
-    (reset_bit::I2C0, I2C0),
-    (reset_bit::I2C1, I2C1),
     (reset_bit::PIO0, PIO0),
     (reset_bit::PIO1, PIO1),
     (reset_bit::PIO2, PIO2),
@@ -430,6 +430,7 @@ impl Peripherals {
             sio: Sio::default(),
             io: Io::new(pins),
             uart: [Uart::default(), Uart::default()],
+            i2c: [I2c::default(), I2c::default()],
             otp: Otp::new(chip_id),
             powman: Powman::default(),
             bootram: BootRam::default(),
@@ -463,6 +464,9 @@ impl Peripherals {
         self.sio.reset();
         for uart in &mut self.uart {
             uart.reset();
+        }
+        for i2c in &mut self.i2c {
+            i2c.reset();
         }
         self.bootram = BootRam::default();
         self.dpram.fill(0);
@@ -534,6 +538,12 @@ impl Peripherals {
         }
         if bits & reset_bit::TIMER1 != 0 {
             self.timer[1] = Timer::default();
+        }
+        if bits & reset_bit::I2C0 != 0 {
+            self.i2c[0].reset();
+        }
+        if bits & reset_bit::I2C1 != 0 {
+            self.i2c[1].reset();
         }
         if bits & reset_bit::UART0 != 0 {
             self.uart[0].reset();
@@ -678,6 +688,8 @@ impl Peripherals {
             IO_BANK0 | IO_QSPI | PADS_BANK0 | PADS_QSPI => self.io.peek(base, offset),
             UART0 => self.uart[0].peek(offset),
             UART1 => self.uart[1].peek(offset),
+            I2C0 => self.i2c[0].peek(offset),
+            I2C1 => self.i2c[1].peek(offset),
             POWMAN => self.powman.read(offset),
             BOOTRAM => self.bootram.peek(offset),
             _ => self.other.get(&base).map_or(0, |r| r.get(offset)),
@@ -697,6 +709,8 @@ impl Peripherals {
             }
             UART0 => self.uart[0].read(offset, ctx.now, &freqs),
             UART1 => self.uart[1].read(offset, ctx.now, &freqs),
+            I2C0 => self.i2c[0].read(offset, ctx.now, &freqs),
+            I2C1 => self.i2c[1].read(offset, ctx.now, &freqs),
             TIMER0 | TIMER1 => {
                 let n = usize::from(base == TIMER1);
                 let source = self.timer_source(n, &freqs);
@@ -761,6 +775,8 @@ impl Peripherals {
             }
             UART0 => self.uart[0].write(offset, value, ctx.now, &freqs),
             UART1 => self.uart[1].write(offset, value, ctx.now, &freqs),
+            I2C0 => self.i2c[0].write(offset, value, ctx.now, &freqs),
+            I2C1 => self.i2c[1].write(offset, value, ctx.now, &freqs),
             POWMAN => {
                 if self.powman.write(offset, value) {
                     let pc = self.clock.pc();
@@ -830,6 +846,9 @@ impl Peripherals {
         for uart in &mut self.uart {
             at(uart.update(now, &freqs));
         }
+        for i2c in &mut self.i2c {
+            at(i2c.update(now, &freqs));
+        }
         self.io.outputs_changed(now, &self.sio);
         next
     }
@@ -850,6 +869,11 @@ impl Peripherals {
         for (i, uart) in self.uart.iter().enumerate() {
             if uart.irq() {
                 lines |= 1 << (irq::UART0 + i as u32);
+            }
+        }
+        for (i, i2c) in self.i2c.iter().enumerate() {
+            if i2c.irq() {
+                lines |= 1 << (irq::I2C0 + i as u32);
             }
         }
         lines

@@ -8,9 +8,11 @@
 //! `--pins` takes the mask of the GPIOs whose changes are printed (hex, all
 //! of them by default).
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use defmt_decoder::{DecodeError, Table};
+use rp2350_rax::devices::i2c::I2cDevice;
 use rp2350_rax::{Config, Event, Rp2350, Variant};
 
 const PS_PER_MS: u64 = 1_000_000_000;
@@ -44,12 +46,86 @@ fn text(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// A device of registers on an I2C bus: the first byte a write brings is the
+/// register, the next ones its bytes; a read gives the register's bytes in
+/// turn, 0xFF past them.
+struct Registers {
+    regs: BTreeMap<u8, Vec<u8>>,
+    reg: u8,
+    pos: usize,
+    first: bool,
+}
+
+impl I2cDevice for Registers {
+    fn start(&mut self, read: bool) -> bool {
+        self.first = !read;
+        self.pos = 0;
+        true
+    }
+
+    fn write(&mut self, byte: u8) -> bool {
+        if self.first {
+            self.reg = byte;
+            self.first = false;
+        } else {
+            let data = self.regs.entry(self.reg).or_default();
+            if self.pos < data.len() {
+                data[self.pos] = byte;
+            } else {
+                data.push(byte);
+            }
+            self.pos += 1;
+        }
+        true
+    }
+
+    fn read(&mut self, _ack: bool) -> u8 {
+        let byte = self
+            .regs
+            .get(&self.reg)
+            .and_then(|data| data.get(self.pos))
+            .copied()
+            .unwrap_or(0xFF);
+        self.pos += 1;
+        byte
+    }
+}
+
+/// `BUS:ADDR[:REG=HEX,...]` (hex numbers): a [`Registers`] device.
+fn parse_i2c(spec: &str) -> Result<(usize, u8, Registers), String> {
+    let usage = || format!("--i2c BUS:ADDR[:REG=HEX,...], not {spec}");
+    let mut parts = spec.splitn(3, ':');
+    let bus = parts.next().and_then(|b| b.parse().ok()).ok_or_else(usage)?;
+    let addr = parts
+        .next()
+        .and_then(|a| u8::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+        .ok_or_else(usage)?;
+    let mut regs = BTreeMap::new();
+    for item in parts.next().unwrap_or("").split(',').filter(|s| !s.is_empty()) {
+        let (reg, data) = item.split_once('=').ok_or_else(usage)?;
+        let reg = u8::from_str_radix(reg.trim_start_matches("0x"), 16).map_err(|_| usage())?;
+        let bytes = (0..data.len() / 2)
+            .map(|i| u8::from_str_radix(&data[2 * i..2 * i + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| usage())?;
+        regs.insert(reg, bytes);
+    }
+    let device = Registers {
+        regs,
+        reg: 0,
+        pos: 0,
+        first: false,
+    };
+    Ok((bus, addr, device))
+}
+
 fn main() -> Result<(), String> {
     let mut ms = 1000u64;
     let mut fast = false;
     let mut flash_mb = 16usize;
     let mut variant = Variant::B;
     let mut pins = u64::MAX;
+    let mut i2c = Vec::new();
     let mut elf_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -69,6 +145,7 @@ fn main() -> Result<(), String> {
                     _ => return Err("--variant A|B".into()),
                 }
             }
+            "--i2c" => i2c.push(parse_i2c(&args.next().ok_or("--i2c BUS:ADDR[:REG=HEX,...]")?)?),
             "--pins" => {
                 let mask = args.next().ok_or("--pins MASK")?;
                 pins = u64::from_str_radix(mask.trim_start_matches("0x"), 16)
@@ -78,7 +155,7 @@ fn main() -> Result<(), String> {
         }
     }
     let elf_path = elf_path
-        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] ELF")?;
+        .ok_or("usage: run [--ms N] [--fast] [--flash MB] [--variant A|B] [--pins MASK] [--i2c BUS:ADDR[:REG=HEX,...]]... ELF")?;
     let elf = std::fs::read(&elf_path).map_err(|e| format!("{elf_path}: {e}"))?;
 
     let table = Table::parse(&elf).ok().flatten();
@@ -90,6 +167,9 @@ fn main() -> Result<(), String> {
     let mut chip = Rp2350::new(config, &elf)?;
     chip.set_fast(fast);
     chip.periph().io.watch(pins);
+    for (bus, addr, device) in i2c {
+        chip.periph().i2c[bus.min(1)].bus.insert(addr, Box::new(device));
+    }
 
     let started = Instant::now();
     let mut logged = 0;
